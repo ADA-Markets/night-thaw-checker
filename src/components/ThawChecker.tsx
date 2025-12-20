@@ -41,35 +41,68 @@ interface StoppedEarlyInfo {
   consecutiveEmpty: number;
 }
 
+interface ThawEvent {
+  amount: number;
+  dateStr: string;
+  thawNumber: number;
+  status: 'upcoming' | 'available' | 'claimed';
+  addressLabel?: string;
+  address?: string;
+}
+
 // Calendar event generation utilities
+const formatICSDate = (date: Date): string => {
+  return date.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+};
+
+interface EventData {
+  title: string;
+  description: string;
+  startDate: Date;
+  endDate: Date;
+  uid?: string;
+}
+
+const createVEvent = (eventData: EventData): string => {
+  const lines = [
+    'BEGIN:VEVENT',
+    `DTSTART:${formatICSDate(eventData.startDate)}`,
+    `DTEND:${formatICSDate(eventData.endDate)}`,
+    `SUMMARY:${eventData.title}`,
+    `DESCRIPTION:${eventData.description.replace(/\n/g, '\\n')}`
+  ];
+
+  if (eventData.uid) {
+    lines.push(`UID:${eventData.uid}`);
+  }
+
+  lines.push('END:VEVENT');
+  return lines.join('\r\n');
+};
+
 const generateICSFile = (title: string, description: string, startDate: Date, endDate: Date): string => {
-  const formatICSDate = (date: Date): string => {
-    return date.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
-  };
+  const vevent = createVEvent({ title, description, startDate, endDate });
 
   const icsContent = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
     'PRODID:-//Midnight Thaw Checker//EN',
-    'BEGIN:VEVENT',
-    `DTSTART:${formatICSDate(startDate)}`,
-    `DTEND:${formatICSDate(endDate)}`,
-    `SUMMARY:${title}`,
-    `DESCRIPTION:${description.replace(/\n/g, '\\n')}`,
-    'END:VEVENT',
+    vevent,
     'END:VCALENDAR'
   ].join('\r\n');
 
   return icsContent;
 };
 
-const downloadICSFile = (amount: number, dateStr: string, thawNumber: number) => {
+const downloadICSFile = (amount: number, dateStr: string, thawNumber: number, addressLabel?: string, address?: string) => {
   const startDate = new Date(dateStr);
   const endDate = new Date(startDate.getTime() + 60 * 60 * 1000); // 1 hour event
   const formattedAmount = (amount / 1_000_000).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-  const title = `Midnight Thaw #${thawNumber} - ${formattedAmount} NIGHT`;
-  const description = `Your Midnight token thaw is now available!\\n\\nAmount: ${formattedAmount} NIGHT\\nClaim at: https://redeem.midnight.gd/`;
+  const addressPart = addressLabel ? `${addressLabel} - ` : '';
+  const title = `Midnight Thaw ${addressPart}#${thawNumber} - ${formattedAmount} NIGHT`;
+  const addressInfo = address ? `\n\nWallet: ${address}` : '';
+  const description = `Your Midnight token thaw is now available!\n\nAmount: ${formattedAmount} NIGHT\nClaim at: https://redeem.midnight.gd/${addressInfo}`;
 
   const icsContent = generateICSFile(title, description, startDate, endDate);
   const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
@@ -81,13 +114,92 @@ const downloadICSFile = (amount: number, dateStr: string, thawNumber: number) =>
   URL.revokeObjectURL(url);
 };
 
-const getGoogleCalendarUrl = (amount: number, dateStr: string, thawNumber: number): string => {
+// Generate ICS file with multiple events
+const generateMultipleEventsICS = (events: ThawEvent[]): string => {
+  const vevents = events
+    .filter((event) => event.status !== 'claimed') // Only include unclaimed thaws
+    .map((event) => {
+      const startDate = new Date(event.dateStr);
+      const endDate = new Date(startDate.getTime() + 60 * 60 * 1000);
+      const formattedAmount = (event.amount / 1_000_000).toLocaleString(
+        'en-US',
+        { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+      );
+
+      const addressPart = event.addressLabel ? `${event.addressLabel} - ` : '';
+      const title = `Midnight Thaw ${addressPart}#${event.thawNumber} - ${formattedAmount} NIGHT`;
+      const addressInfo = event.address ? `\n\nWallet: ${event.address}` : '';
+      const description = `Your Midnight token thaw is now available!\n\nAmount: ${formattedAmount} NIGHT\nClaim at: https://redeem.midnight.gd/${addressInfo}`;
+
+      return createVEvent({
+        title,
+        description,
+        startDate,
+        endDate,
+        uid: `${event.addressLabel}-${event.thawNumber}-${event.dateStr}@midnight-thaw-checker`
+      });
+    });
+
+  const icsContent = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Midnight Thaw Checker//EN',
+    'CALSCALE:GREGORIAN',
+    ...vevents,
+    'END:VCALENDAR'
+  ].join('\r\n');
+
+  return icsContent;
+};
+
+// Download all events as a single ICS file
+const downloadAllEventsICS = (results: AddressResult[]) => {
+  const events: ThawEvent[] = [];
+
+  results.forEach((result) => {
+    if (result.schedule && result.schedule.thaws) {
+      let addressThawCounter = 1;
+      result.schedule.thaws.forEach((thaw) => {
+        events.push({
+          amount: thaw.amount,
+          dateStr: thaw.thawing_period_start,
+          thawNumber: addressThawCounter,
+          status: thaw.status,
+          addressLabel: result.label,
+          address: result.address,
+        });
+        addressThawCounter++;
+      });
+    }
+  });
+
+  if (events.length === 0) {
+    alert("No unclaimed thaws to export");
+    return;
+  }
+
+  const icsContent = generateMultipleEventsICS(events);
+  const blob = new Blob([icsContent], { type: "text/calendar;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `midnight-thaws-all-${
+    new Date().toISOString().split("T")[0]
+  }.ics`;
+  a.click();
+  URL.revokeObjectURL(url);
+};
+
+
+const getGoogleCalendarUrl = (amount: number, dateStr: string, thawNumber: number, addressLabel?: string, address?: string): string => {
   const startDate = new Date(dateStr);
   const endDate = new Date(startDate.getTime() + 60 * 60 * 1000);
   const formattedAmount = (amount / 1_000_000).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-  const title = `Midnight Thaw #${thawNumber} - ${formattedAmount} NIGHT`;
-  const description = `Your Midnight token thaw is now available!\n\nAmount: ${formattedAmount} NIGHT\nClaim at: https://redeem.midnight.gd/`;
+  const addressPart = addressLabel ? `${addressLabel} - ` : '';
+  const title = `Midnight Thaw ${addressPart}#${thawNumber} - ${formattedAmount} NIGHT`;
+  const addressInfo = address ? `\n\nWallet: ${address}` : '';
+  const description = `Your Midnight token thaw is now available!\n\nAmount: ${formattedAmount} NIGHT\nClaim at: https://redeem.midnight.gd/${addressInfo}`;
 
   const formatGoogleDate = (date: Date): string => {
     return date.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
@@ -103,13 +215,15 @@ const getGoogleCalendarUrl = (amount: number, dateStr: string, thawNumber: numbe
   return `https://calendar.google.com/calendar/render?${params.toString()}`;
 };
 
-const getOutlookCalendarUrl = (amount: number, dateStr: string, thawNumber: number): string => {
+const getOutlookCalendarUrl = (amount: number, dateStr: string, thawNumber: number, addressLabel?: string, address?: string): string => {
   const startDate = new Date(dateStr);
   const endDate = new Date(startDate.getTime() + 60 * 60 * 1000);
   const formattedAmount = (amount / 1_000_000).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-  const title = `Midnight Thaw #${thawNumber} - ${formattedAmount} NIGHT`;
-  const description = `Your Midnight token thaw is now available!\n\nAmount: ${formattedAmount} NIGHT\nClaim at: https://redeem.midnight.gd/`;
+  const addressPart = addressLabel ? `${addressLabel} - ` : '';
+  const title = `Midnight Thaw ${addressPart}#${thawNumber} - ${formattedAmount} NIGHT`;
+  const addressInfo = address ? `\n\nWallet: ${address}` : '';
+  const description = `Your Midnight token thaw is now available!\n\nAmount: ${formattedAmount} NIGHT\nClaim at: https://redeem.midnight.gd/${addressInfo}`;
 
   const params = new URLSearchParams({
     path: '/calendar/action/compose',
@@ -723,6 +837,26 @@ export default function ThawChecker() {
 
               <div className="flex gap-2">
                 <button
+                  onClick={() => downloadAllEventsICS(results)}
+                  className="px-4 py-2 bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-500 hover:to-emerald-500 text-white rounded-lg font-medium transition-all flex items-center gap-2"
+                  title="Download all unclaimed thaws as a single ICS file"
+                >
+                  <svg
+                    className="w-4 h-4"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+                    />
+                  </svg>
+                  Download All (.ics)
+                </button>
+                <button
                   onClick={exportToCSV}
                   className="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white rounded-lg font-medium transition-all flex items-center gap-2"
                 >
@@ -800,6 +934,8 @@ export default function ThawChecker() {
                           formatDate={formatDate}
                           getTimeUntil={getTimeUntil}
                           getStatusColor={getStatusColor}
+                          addressLabel={result.label}
+                          address={result.address}
                         />
                       ) : (
                         <TableView
@@ -807,6 +943,8 @@ export default function ThawChecker() {
                           formatAmount={formatAmount}
                           formatDate={formatDate}
                           getTimeUntil={getTimeUntil}
+                          addressLabel={result.label}
+                          address={result.address}
                         />
                       )
                     ) : null}
@@ -858,7 +996,7 @@ export default function ThawChecker() {
 }
 
 // Add to Calendar Button Component
-function AddToCalendarButton({ amount, dateStr, thawNumber }: { amount: number; dateStr: string; thawNumber: number }) {
+function AddToCalendarButton({ amount, dateStr, thawNumber, addressLabel, address }: { amount: number; dateStr: string; thawNumber: number; addressLabel?: string; address?: string }) {
   const [isOpen, setIsOpen] = useState(false);
 
   // Don't show for past dates or claimed thaws
@@ -891,7 +1029,7 @@ function AddToCalendarButton({ amount, dateStr, thawNumber }: { amount: number; 
 
             <button
               onClick={() => {
-                downloadICSFile(amount, dateStr, thawNumber);
+                downloadICSFile(amount, dateStr, thawNumber, addressLabel, address);
                 setIsOpen(false);
               }}
               className="w-full px-4 py-2 text-left text-sm text-gray-200 hover:bg-gray-700 flex items-center gap-2"
@@ -903,7 +1041,7 @@ function AddToCalendarButton({ amount, dateStr, thawNumber }: { amount: number; 
             </button>
 
             <a
-              href={getGoogleCalendarUrl(amount, dateStr, thawNumber)}
+              href={getGoogleCalendarUrl(amount, dateStr, thawNumber, addressLabel, address)}
               target="_blank"
               rel="noopener noreferrer"
               onClick={() => setIsOpen(false)}
@@ -916,7 +1054,7 @@ function AddToCalendarButton({ amount, dateStr, thawNumber }: { amount: number; 
             </a>
 
             <a
-              href={getOutlookCalendarUrl(amount, dateStr, thawNumber)}
+              href={getOutlookCalendarUrl(amount, dateStr, thawNumber, addressLabel, address)}
               target="_blank"
               rel="noopener noreferrer"
               onClick={() => setIsOpen(false)}
@@ -940,13 +1078,17 @@ function TimelineView({
   formatAmount,
   formatDate,
   getTimeUntil,
-  getStatusColor
+  getStatusColor,
+  addressLabel,
+  address
 }: {
   thaws: Thaw[];
   formatAmount: (amount: number) => string;
   formatDate: (date: string) => string;
   getTimeUntil: (date: string) => string;
   getStatusColor: (status: string, date: string) => string;
+  addressLabel?: string;
+  address?: string;
 }) {
   return (
     <div className="space-y-6">
@@ -989,6 +1131,8 @@ function TimelineView({
                     amount={thaw.amount}
                     dateStr={thaw.thawing_period_start}
                     thawNumber={idx + 1}
+                    addressLabel={addressLabel}
+                    address={address}
                   />
                 )}
               </div>
@@ -1005,12 +1149,16 @@ function TableView({
   thaws,
   formatAmount,
   formatDate,
-  getTimeUntil
+  getTimeUntil,
+  addressLabel,
+  address
 }: {
   thaws: Thaw[];
   formatAmount: (amount: number) => string;
   formatDate: (date: string) => string;
   getTimeUntil: (date: string) => string;
+  addressLabel?: string;
+  address?: string;
 }) {
   return (
     <div className="overflow-x-auto custom-scrollbar">
@@ -1049,6 +1197,8 @@ function TableView({
                     amount={thaw.amount}
                     dateStr={thaw.thawing_period_start}
                     thawNumber={idx + 1}
+                    addressLabel={addressLabel}
+                    address={address}
                   />
                 )}
               </td>
